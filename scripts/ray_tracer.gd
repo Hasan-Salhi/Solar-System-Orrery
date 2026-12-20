@@ -18,8 +18,8 @@ const WORKGROUP_SIZE = 8
 
 # The animation is controlled by a single state variable that
 # is manipulated via keyboard controls.
-var rotation_radians := 0.0
 @export var rotation_speed := 1.5
+@export var orbit_speed := 0.2
 
 var rd: RenderingDevice
 var shader: RID
@@ -44,33 +44,73 @@ var initialized := false
 # --------------------------------------------------
 
 # Each sphere has:
-# Center XYZ, radius, material ID
-#
+# Center XYZ, radius, material ID,
+# Celestial body name, rotation speed and current rotation,
+# Orbital parent, orbit speed, orbit radius,
+# Initial orbit angle
 # Sphere data is pused to the compute shader
 
 var sphere_data = [
+	# Sun
 	{
+		"celestial-body": "Sun",
 		"center": Vector3(0.0, 0.0, 0.0),
-		"radius": 1.5,
+		"radius": 4.0,
+		"tilt": 0.0,
+		"rotation-speed": 0.15,
+		"rotation": 0.0,
+		"orbital-parent": "",
+		"orbit-speed": 0.0,
+		"orbit-radius": 0.0,
+		"orbit-angle": 0.0,
+		"orbit-plane": 0.0,
 		"material": 0
+	},
+	# Earth
+	{
+		"celestial-body": "Earth",
+		"center": Vector3(20.0, 0.0, 0.0),
+		"radius": 1.0,
+		"tilt": 0.4091, # 23.44 degrees
+		"rotation-speed": 1.0,
+		"rotation": 0.0,
+		"orbital-parent": "Sun",
+		"orbit-speed": 0.125,
+		"orbit-radius": 20.0,
+		"orbit-angle": 0.0,
+		"orbit-plane": 0.0,
+		"material": 1
+	},
+	# Moon
+	{
+		"celestial-body": "Moon",
+		"center": Vector3(24.0, 0.0, 0.0),
+		"radius": 0.167,
+		"tilt": 0.1166,
+		"rotation-speed": -1.5,
+		"rotation": 3.14159265,	# Moon tidally locked with near side facing Earth
+		"orbital-parent": "Earth",
+		"orbit-speed": 1.5,
+		"orbit-radius": 4.0,
+		"orbit-angle": 0.0,
+		"orbit-plane": 0.0897, # 5.14 degrees
+		"material": 2
+	},
+	# Space Background
+	{
+		"celestial-body": "Space",
+		"center": Vector3(0.0, 0.0, 0.0),
+		"radius": 100.0,
+		"tilt": 0.0,
+		"rotation-speed": -0.0015,
+		"rotation": 0.0,
+		"orbital-parent": "",
+		"orbit-speed": 0.0,
+		"orbit-radius": 0.0,
+		"orbit-angle": 0.0,
+		"orbit-plane": 0.0,
+		"material": 3
 	}
-	# add additional spheres as needed
-	#,
-	#{
-	#	"center": Vector3(0.0, 0.0, 0.0),
-	#	"radius": 1.0,
-	#	"material": 1
-	#},
-	#{
-	#	"center": Vector3(1.8, 0.0, 0.0),
-	#	"radius": 1.0,
-	#	"material": 2
-	#},
-	#{
-	#	"center": Vector3(0.0, 2.0, -1.0),
-	#	"radius": 0.65,
-	#	"material": 3
-	#}
 ]
 
 
@@ -170,10 +210,10 @@ func create_sphere_buffer():
 		data.append(center.z)
 		data.append(radius)
 
-		# Second vec4: material ID, padding.
+		# Second vec4: material ID, tilt, and padding.
 		data.append(float(material))
-		data.append(0.0)
-		data.append(0.0)
+		data.append(sphere["tilt"])
+		data.append(sphere["orbit-plane"])
 		data.append(0.0)
 
 	var bytes = data.to_byte_array()
@@ -369,16 +409,41 @@ func get_camera_data() -> PackedByteArray:
 		0.0
 	]))
 	
-	# Rotation information / animation state
+	# Rotation information / animation state for each celestial body
 	data.append_array(PackedFloat32Array([
-		rotation_radians,
-		0.0,
-		0.0,
-		0.0
+		sphere_data[0]["rotation"],
+		sphere_data[1]["rotation"],
+		sphere_data[2]["rotation"],
+		sphere_data[3]["rotation"]
 	]))
 
 	return data.to_byte_array()
 
+# --------------------------------------------------
+#
+# --------------------------------------------------
+
+func get_sphere_data() -> PackedByteArray:
+	var data := PackedFloat32Array()
+
+	for sphere in sphere_data:
+		# vec4 center coords and radius
+		data.append_array(PackedFloat32Array([
+			sphere["center"].x,
+			sphere["center"].y,
+			sphere["center"].z,
+			sphere["radius"]
+		]))
+
+		# vec4 material, tilt, and orbit plane (padded to 16 bytes for std430 alignment)
+		data.append_array(PackedFloat32Array([
+			float(sphere["material"]),
+			float(sphere["tilt"]),
+			float(sphere["orbit-plane"]),
+			0.0
+		]))
+
+	return data.to_byte_array()
 
 # --------------------------------------------------
 # DISPATCH COMPUTE SHADER
@@ -442,21 +507,99 @@ func render_frame():
 
 	display_texture.update(image)
 
+# --------------------------------------------------
+# GET CELESTIAL BODY FROM ARRAY BY NAME
+# --------------------------------------------------
+
+func get_celestial_body(body_name):
+	for sphere in sphere_data:
+		if sphere["celestial-body"] == body_name:
+			return sphere
+	return {}
 
 # --------------------------------------------------
 # UPDATE
 # --------------------------------------------------
 
+func update_orbit(sphere, delta, going_right):		
+	if sphere["orbital-parent"] != "":
+		var parent = get_celestial_body(sphere["orbital-parent"])
+	
+		# Get sphere position relative to parent
+		var radius = sphere["orbit-radius"]
+	
+		# Get change in angle for this body
+		var theta = sphere["orbit-speed"] * delta
+		
+		# Orbit plane
+		var phi = sphere["orbit-plane"]
+			
+		# Update current orbit angle
+		if going_right:
+			sphere["orbit-angle"] += theta
+		else:
+			sphere["orbit-angle"] -= 2.0 * theta
+			
+		# Get new x and z positions
+		var delta_x = radius * cos(sphere["orbit-angle"]) * cos(phi)
+		var delta_y = radius * cos(sphere["orbit-angle"]) * sin(phi)
+		var delta_z = radius * sin(sphere["orbit-angle"])
+	
+		# 3. Add parent center back so Moon follows Earth
+		sphere["center"].x = parent["center"].x + delta_x
+		sphere["center"].y = parent["center"].y + delta_y
+		sphere["center"].z = parent["center"].z + delta_z
+
+func update_rotate(sphere, delta, going_right):
+	if going_right:
+		sphere["rotation"] += sphere["rotation-speed"] * delta
+	else:
+		sphere["rotation"] -= 2.0 * sphere["rotation-speed"] * delta
+
 func _process(delta):
 	if not initialized:
 		return
 
-	# Rotate using keyboard input.
-	if Input.is_action_pressed("rotate_left"):
-		rotation_radians -= rotation_speed * delta
+	var moving_right = true
 
-	if Input.is_action_pressed("rotate_right"):
-		rotation_radians += rotation_speed * delta
+	# Update rotation and orbit continuously
+	for sphere in sphere_data:		
+		update_rotate(sphere, delta, moving_right)
+		
+		update_orbit(sphere, delta, moving_right)
+
+		# Rotate using keyboard input.
+		if Input.is_action_pressed("rotate_left"):
+			moving_right = false
+			
+			if sphere["celestial-body"] != "Space":
+				update_rotate(sphere, delta, moving_right)
+			
+			update_orbit(sphere, delta, moving_right)
+
+		if Input.is_action_pressed("rotate_right"):
+			moving_right = true
+			
+			if sphere["celestial-body"] != "Space":
+				update_rotate(sphere, delta, moving_right)
+			
+			update_orbit(sphere, delta, moving_right)
+		
+		# Keep rotation and orbit angles between 0 and 2 * PI
+		if sphere["rotation"] >= 2.0 * 3.14159265:
+			sphere["rotation"] -= 2.0 * 3.14159265
+		elif sphere["rotation"] <= 0.0:
+			sphere["rotation"] += 2.0 * 3.14159265
+		
+		if sphere["orbit-angle"] >= 2.0 * 3.14159265:
+			sphere["orbit-angle"] -= 2.0 * 3.14159265
+		elif sphere["orbit-angle"] <= 0.0:
+			sphere["orbit-angle"] += 2.0 * 3.14159265
+	
+	moving_right = true
+
+	var updated_spheres := get_sphere_data()
+	rd.buffer_update(sphere_buffer, 0, updated_spheres.size(), updated_spheres)
 
 	render_frame()
 
